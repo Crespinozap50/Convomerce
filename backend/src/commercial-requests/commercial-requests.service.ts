@@ -194,7 +194,10 @@ export class CommercialRequestsService {
       `select request_type,pos_sync_status from app.commercial_requests where id=$1`,[requestId]);
     if(!current.rows[0])throw notFound('COMMERCIAL_REQUEST_NOT_FOUND','Commercial request was not found');
     if(current.rows[0].request_type!=='order')throw badRequest('LOGGRO_RETRY_NOT_APPLICABLE','Only orders can be pushed to Loggro');
-    await client.query(`update app.commercial_requests set pos_sync_status='pending',pos_last_error_code=null where id=$1`,[requestId]);
+    // D-208: only a failed push can be retried by hand — retrying one that
+    // is 'pushing' or already 'synced' is how a kitchen gets an order twice.
+    if(current.rows[0].pos_sync_status!=='failed')throw badRequest('LOGGRO_RETRY_NOT_FAILED','Only a failed Loggro push can be retried');
+    await client.query(`update app.commercial_requests set pos_sync_status='pending',pos_last_error_code=null,pos_push_started_at=null where id=$1`,[requestId]);
     await client.query(
       `insert into app.outbox_events(id,tenant_id,event_type,aggregate_type,aggregate_id,correlation_id,payload_schema_version,payload)
        values($1,$2,'order.confirmed','commercial_request',$3,$4,1,jsonb_build_object('commercialRequestId',($3::uuid)::text))`,
@@ -247,7 +250,9 @@ export class CommercialRequestsService {
     const posEnabled=await client.query<{enabled:boolean}>(
       `select enabled from app.tenant_capabilities where tenant_id=$1 and capability='loggro_pos'`,[tenantId]);
     if(!posEnabled.rows[0]?.enabled)return;
-    await client.query(`update app.commercial_requests set pos_sync_status='pending' where id=$1`,[requestId]);
+    // D-208: never reset a push that is in flight or already landed.
+    const queued=await client.query(`update app.commercial_requests set pos_sync_status='pending' where id=$1 and pos_sync_status in ('not_applicable','pending','failed') returning id`,[requestId]);
+    if(!queued.rows[0])return;
     await client.query(
       `insert into app.outbox_events(id,tenant_id,event_type,aggregate_type,aggregate_id,correlation_id,payload_schema_version,payload)
        values($1,$2,'order.confirmed','commercial_request',$3,$4,1,jsonb_build_object('commercialRequestId',($3::uuid)::text))`,

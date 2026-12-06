@@ -166,6 +166,35 @@ describe('CommercialRequestsService',()=>{
     expect(queries.some(sql=>sql.includes("pos_sync_status='pending'"))).toBe(false);
   });
 
+  it('never re-queues a Loggro push that is already in flight or synced when an order is accepted again (D-208)',async()=>{
+    const queries:string[]=[];
+    const client={query:jest.fn(async(sql:string)=>{
+      queries.push(sql);
+      if(sql.includes('from app.tenant_users'))return{rows:[{role:'operator'}]};
+      if(sql.includes('for update'))return{rows:[{status:'ready',request_type:'order'}]};
+      if(sql.includes("capability='loggro_pos'"))return{rows:[{enabled:true}]};
+      if(sql.includes("set pos_sync_status='pending'"))return{rows:[]};
+      if(sql.includes('from app.commercial_requests request') && sql.includes('conv.channel_id'))
+        return{rows:[{conversation_id:'conv-1',channel_id:'channel-1',locale:'es'}]};
+      return{rows:[{id:'request-1',request_type:'order',status:'accepted',currency:'COP',subtotal_minor:'0',total_minor:'0'}]};
+    })};
+    const db={withTenantTransaction:(_tenant:string,operation:(client:unknown)=>unknown)=>operation(client)} as never;
+    await new CommercialRequestsService(db,{cancelOrder:jest.fn()} as never).changeStatus('tenant-1','user-1','request-1','accepted');
+    expect(queries.some(sql=>sql.includes("insert into app.outbox_events") && sql.includes("'order.confirmed'"))).toBe(false);
+  });
+
+  it.each(['synced','pushing','pending'])('refuses a manual Loggro retry when the push is %s, not failed (D-208)',async status=>{
+    const client={query:jest.fn(async(sql:string)=>{
+      if(sql.includes('from app.tenant_users'))return{rows:[{role:'admin'}]};
+      if(sql.includes('select request_type,pos_sync_status'))return{rows:[{request_type:'order',pos_sync_status:status}]};
+      return{rows:[]};
+    })};
+    const db={withTenantTransaction:(_tenant:string,operation:(client:unknown)=>unknown)=>operation(client)} as never;
+    await expect(new CommercialRequestsService(db,{cancelOrder:jest.fn()} as never).retryPosSync('tenant-1','user-1','request-1'))
+      .rejects.toMatchObject({message:expect.stringContaining('Only a failed Loggro push can be retried')});
+    expect(client.query.mock.calls.some(([sql])=>String(sql).includes('insert into app.outbox_events'))).toBe(false);
+  });
+
   it('never notifies for a reservation/appointment accepted (order-only copy)',async()=>{
     const queries:string[]=[];
     const client={query:jest.fn(async(sql:string)=>{

@@ -1,3 +1,4 @@
+import { UnrecoverableError } from "bullmq";
 import { LoggroOrderSyncService } from "./loggro-order-sync.service";
 
 describe("LoggroOrderSyncService", () => {
@@ -37,10 +38,14 @@ describe("LoggroOrderSyncService", () => {
   function noModifiers() {
     return { rows: [] };
   }
+  function claimed() {
+    return { rows: [{ id: commercialRequestId }] };
+  }
 
   it("throws naming the unmapped item, before ever calling the Loggro API", async () => {
     const query = jest
       .fn()
+      .mockResolvedValueOnce(claimed())
       .mockResolvedValueOnce(connectionRow())
       .mockResolvedValueOnce(requestRow())
       .mockResolvedValueOnce({
@@ -57,6 +62,7 @@ describe("LoggroOrderSyncService", () => {
   it("throws when the tenant has no table name pattern configured, before calling the Loggro API", async () => {
     const query = jest
       .fn()
+      .mockResolvedValueOnce(claimed())
       .mockResolvedValueOnce(connectionRow(null))
       .mockResolvedValueOnce(requestRow())
       .mockResolvedValueOnce({ rows: [] })
@@ -73,6 +79,7 @@ describe("LoggroOrderSyncService", () => {
   it("on success, records pos_sync_status='synced' with the real external order id", async () => {
     const query = jest
       .fn()
+      .mockResolvedValueOnce(claimed())
       .mockResolvedValueOnce(connectionRow())
       .mockResolvedValueOnce(requestRow())
       .mockResolvedValueOnce({
@@ -91,7 +98,7 @@ describe("LoggroOrderSyncService", () => {
       { product: "loggro-prod-1", quantity: 2, unit_price: 17900, notes: ["Pedido #00000301"] },
     ]);
     expect(orderPayload.groupName).toBe("WhatsApp - Pedido 00000301");
-    const finalWrite = query.mock.calls[4];
+    const finalWrite = query.mock.calls[5];
     expect(String(finalWrite[0])).toContain("pos_sync_status='synced'");
     expect(finalWrite[1]).toEqual([commercialRequestId, ["loggro-order-1"]]);
   });
@@ -104,6 +111,7 @@ describe("LoggroOrderSyncService", () => {
     // a real orphan on the real Bot Convomerce table, cleaned up by hand.
     const query = jest
       .fn()
+      .mockResolvedValueOnce(claimed())
       .mockResolvedValueOnce(connectionRow())
       .mockResolvedValueOnce(requestRow())
       .mockResolvedValueOnce({
@@ -121,13 +129,14 @@ describe("LoggroOrderSyncService", () => {
     const result = await service(query, { createOrder }).pushOrder(tenantId, commercialRequestId);
 
     expect(result).toEqual({ externalOrderIds: ["loggro-order-parent", "loggro-order-modifier"] });
-    const finalWrite = query.mock.calls[4];
+    const finalWrite = query.mock.calls[5];
     expect(finalWrite[1]).toEqual([commercialRequestId, ["loggro-order-parent", "loggro-order-modifier"]]);
   });
 
   it("folds an unmapped modifier into the line's notes instead of dropping it", async () => {
     const query = jest
       .fn()
+      .mockResolvedValueOnce(claimed())
       .mockResolvedValueOnce(connectionRow())
       .mockResolvedValueOnce(requestRow())
       .mockResolvedValueOnce({
@@ -156,6 +165,7 @@ describe("LoggroOrderSyncService", () => {
     // triggers a real Loggro-side rendering bug (D-192, docs/decisions.md).
     const query = jest
       .fn()
+      .mockResolvedValueOnce(claimed())
       .mockResolvedValueOnce(connectionRow())
       .mockResolvedValueOnce(requestRow())
       .mockResolvedValueOnce({
@@ -189,7 +199,11 @@ describe("LoggroOrderSyncService", () => {
     await service(query).markFailed(tenantId, commercialRequestId, new Error("Loggro API call failed with HTTP 500"));
 
     expect(String(query.mock.calls[0][0])).toContain("pos_sync_status='failed'");
-    expect(query.mock.calls[0][1]).toEqual([commercialRequestId, "Loggro API call failed with HTTP 500"]);
+    expect(query.mock.calls[0][1]).toEqual([
+      commercialRequestId,
+      "Loggro API call failed with HTTP 500",
+      "LOGGRO_PUSH_UNCERTAIN: Loggro API call failed with HTTP 500",
+    ]);
   });
 
   // D-194 (docs/decisions.md): the tenant no longer points at one fixed
@@ -207,6 +221,7 @@ describe("LoggroOrderSyncService", () => {
     it("picks the lowest-numbered free table from the matching pool, ignoring tables outside the pattern", async () => {
       const query = jest
         .fn()
+        .mockResolvedValueOnce(claimed())
         .mockResolvedValueOnce(connectionRow())
         .mockResolvedValueOnce(requestRow())
         .mockResolvedValueOnce(lineRow())
@@ -231,6 +246,7 @@ describe("LoggroOrderSyncService", () => {
     it("throws when no real Loggro table matches the configured pattern", async () => {
       const query = jest
         .fn()
+        .mockResolvedValueOnce(claimed())
         .mockResolvedValueOnce(connectionRow())
         .mockResolvedValueOnce(requestRow())
         .mockResolvedValueOnce(lineRow())
@@ -252,6 +268,7 @@ describe("LoggroOrderSyncService", () => {
       // entero está ocupado, crea la siguiente mesa numerada.
       const query = jest
         .fn()
+        .mockResolvedValueOnce(claimed())
         .mockResolvedValueOnce(connectionRow())
         .mockResolvedValueOnce(requestRow())
         .mockResolvedValueOnce(lineRow())
@@ -275,6 +292,7 @@ describe("LoggroOrderSyncService", () => {
     it("never reuses a deactivated table's number when creating the next one", async () => {
       const query = jest
         .fn()
+        .mockResolvedValueOnce(claimed())
         .mockResolvedValueOnce(connectionRow())
         .mockResolvedValueOnce(requestRow())
         .mockResolvedValueOnce(lineRow())
@@ -301,6 +319,7 @@ describe("LoggroOrderSyncService", () => {
       // Prueba" table must never be picked as a real destination.
       const query = jest
         .fn()
+        .mockResolvedValueOnce(claimed())
         .mockResolvedValueOnce(connectionRow())
         .mockResolvedValueOnce(requestRow())
         .mockResolvedValueOnce(lineRow())
@@ -391,6 +410,109 @@ describe("LoggroOrderSyncService", () => {
       const { svc, api } = cancelService({ externalIds: null });
       expect(await svc.cancelOrder(tenantId, commercialRequestId, "nota valida")).toEqual({ cancelled: [], alreadyCancelled: [] });
       expect(api.getTables).not.toHaveBeenCalled();
+    });
+  });
+
+  describe("never sends the same order to Loggro twice (D-208)", () => {
+    const mappedLine = {
+      rows: [{ id: "line-1", description_snapshot: "Tacos de pollo", quantity: "1", unit_price_minor_snapshot: "1790000", external_product_id: "loggro-prod-1" }],
+    };
+    function notClaimed() {
+      return { rows: [] };
+    }
+    function current(status: string, startedAgoMs: number | null, ids: string[] | null = null) {
+      return {
+        rows: [{
+          pos_sync_status: status,
+          pos_external_order_id: ids,
+          pos_push_started_at: startedAgoMs === null ? null : new Date(Date.now() - startedAgoMs),
+        }],
+      };
+    }
+
+    it("a second job for an order already synced returns the stored ids and never calls Loggro", async () => {
+      const query = jest.fn().mockResolvedValueOnce(notClaimed()).mockResolvedValueOnce(current("synced", null, ["loggro-order-1"]));
+      const createOrder = jest.fn();
+      await expect(service(query, { createOrder }).pushOrder(tenantId, commercialRequestId))
+        .resolves.toEqual({ externalOrderIds: ["loggro-order-1"] });
+      expect(createOrder).not.toHaveBeenCalled();
+    });
+
+    it("while another push is in flight, waits for a retry instead of sending again", async () => {
+      const query = jest.fn().mockResolvedValueOnce(notClaimed()).mockResolvedValueOnce(current("pushing", 5_000));
+      const createOrder = jest.fn();
+      const error = await service(query, { createOrder }).pushOrder(tenantId, commercialRequestId).catch((e) => e);
+      expect(error).toBeInstanceOf(Error);
+      expect(error).not.toBeInstanceOf(UnrecoverableError);
+      expect(createOrder).not.toHaveBeenCalled();
+    });
+
+    it("a push left half-done by a crash is flagged LOGGRO_PUSH_UNCERTAIN and never re-sent", async () => {
+      const query = jest.fn()
+        .mockResolvedValueOnce(notClaimed())
+        .mockResolvedValueOnce(current("pushing", 10 * 60_000))
+        .mockResolvedValueOnce({ rows: [] });
+      const createOrder = jest.fn();
+      const error = await service(query, { createOrder }).pushOrder(tenantId, commercialRequestId).catch((e) => e);
+      expect(error).toBeInstanceOf(UnrecoverableError);
+      expect(String(error.message)).toContain("LOGGRO_PUSH_UNCERTAIN");
+      expect(createOrder).not.toHaveBeenCalled();
+      const write = query.mock.calls[2];
+      expect(String(write[0])).toContain("pos_sync_status='failed'");
+      expect(String(write[0])).toContain("pos_sync_status='pushing'");
+      expect(String(write[1][1])).toMatch(/^LOGGRO_PUSH_UNCERTAIN/);
+    });
+
+    it("a timeout from Loggro (it may have created the order) is flagged uncertain, not retried", async () => {
+      const query = jest.fn()
+        .mockResolvedValueOnce(claimed())
+        .mockResolvedValueOnce(connectionRow())
+        .mockResolvedValueOnce(requestRow())
+        .mockResolvedValueOnce(mappedLine)
+        .mockResolvedValueOnce(noModifiers())
+        .mockResolvedValueOnce({ rows: [] });
+      const createOrder = jest.fn().mockRejectedValue(new Error("The operation was aborted due to timeout"));
+      const error = await service(query, { createOrder }).pushOrder(tenantId, commercialRequestId).catch((e) => e);
+      expect(error).toBeInstanceOf(UnrecoverableError);
+      expect(createOrder).toHaveBeenCalledTimes(1);
+      const write = query.mock.calls[5];
+      expect(String(write[0])).toContain("pos_sync_status='failed'");
+      expect(String(write[1][1])).toMatch(/^LOGGRO_PUSH_UNCERTAIN: The operation was aborted/);
+    });
+
+    it("a 4xx refusal from Loggro (nothing created) hands the claim back so a retry is safe", async () => {
+      const query = jest.fn()
+        .mockResolvedValueOnce(claimed())
+        .mockResolvedValueOnce(connectionRow())
+        .mockResolvedValueOnce(requestRow())
+        .mockResolvedValueOnce(mappedLine)
+        .mockResolvedValueOnce(noModifiers())
+        .mockResolvedValueOnce({ rows: [] });
+      const refusal = new Error("Loggro API call failed with HTTP 400: bad product");
+      const createOrder = jest.fn().mockRejectedValue(refusal);
+      await expect(service(query, { createOrder }).pushOrder(tenantId, commercialRequestId)).rejects.toBe(refusal);
+      const write = query.mock.calls[5];
+      expect(String(write[0])).toContain("pos_sync_status='pending'");
+      expect(String(write[0])).toContain("pos_sync_status='pushing'");
+    });
+
+    it("an error before calling Loggro hands the claim back so a retry is safe", async () => {
+      const query = jest.fn()
+        .mockResolvedValueOnce(claimed())
+        .mockResolvedValueOnce(connectionRow(null))
+        .mockResolvedValueOnce(requestRow())
+        .mockResolvedValueOnce({ rows: [] })
+        .mockResolvedValueOnce(noModifiers())
+        .mockResolvedValueOnce({ rows: [] });
+      await expect(service(query).pushOrder(tenantId, commercialRequestId)).rejects.toThrow(/table name pattern/);
+      expect(String(query.mock.calls[5][0])).toContain("pos_sync_status='pending'");
+    });
+
+    it("an order that is not pending a push is never sent", async () => {
+      const query = jest.fn().mockResolvedValueOnce(notClaimed()).mockResolvedValueOnce(current("not_applicable", null));
+      const createOrder = jest.fn();
+      await expect(service(query, { createOrder }).pushOrder(tenantId, commercialRequestId)).rejects.toBeInstanceOf(UnrecoverableError);
+      expect(createOrder).not.toHaveBeenCalled();
     });
   });
 });

@@ -1,4 +1,5 @@
 import { Injectable } from "@nestjs/common";
+import { UnrecoverableError } from "bullmq";
 import { PoolClient } from "pg";
 import { randomBytes } from "node:crypto";
 import { DatabaseService } from "../database/database.service";
@@ -26,6 +27,29 @@ function tableNumber(name: string): number {
 // statuses means the table's tab is open — only Cancelada (and Pagada,
 // seen in the real report but not yet exercised live here) are excluded.
 const OCCUPIED_STATUSES = ["Espera", "Cocina", "Listo", "Entregado"];
+
+// D-208 (docs/decisions.md): a push left in 'pushing' longer than this is a
+// push whose process died (or whose final write failed) somewhere between
+// "Loggro may have created the order" and "we recorded its ids". It is never
+// re-sent automatically — that is exactly how a kitchen gets the same order
+// twice — it is surfaced as LOGGRO_PUSH_UNCERTAIN for a human to check.
+const PUSH_STALE_AFTER_MS = 2 * 60 * 1000;
+export const LOGGRO_PUSH_UNCERTAIN = "LOGGRO_PUSH_UNCERTAIN";
+
+// A Loggro answer with an HTTP 4xx status means Loggro received the request
+// and refused it, so nothing was created and a retry is safe. Anything else
+// (timeout, network error, 5xx) may have created the order.
+function isDefiniteRejection(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : "";
+  return /Loggro API call failed with HTTP 4\d\d/.test(message);
+}
+
+type Claim =
+  | { kind: "claimed" }
+  | { kind: "already_synced"; externalOrderIds: string[] }
+  | { kind: "in_flight" }
+  | { kind: "stale" }
+  | { kind: "not_pushable"; status: string };
 
 type OrderContext = {
   connectionId: string;
@@ -56,6 +80,68 @@ export class LoggroOrderSyncService {
   // line: an unmapped catalog item or a missing home-delivery table both
   // throw a specific, actionable error instead of guessing.
   async pushOrder(tenantId: string, commercialRequestId: string): Promise<{ externalOrderIds: string[] }> {
+    // D-208: claim the request before talking to Loggro, so a duplicate job,
+    // a BullMQ retry or a crash mid-push can never send the order twice.
+    const claim = await this.claim(tenantId, commercialRequestId);
+    if (claim.kind === "already_synced") return { externalOrderIds: claim.externalOrderIds };
+    if (claim.kind === "in_flight")
+      throw new Error("Another push of this order to Loggro is still in progress — will check again on retry");
+    if (claim.kind === "not_pushable")
+      throw new UnrecoverableError(`Order is not pending a Loggro push (status ${claim.status})`);
+    if (claim.kind === "stale") {
+      await this.markUncertain(tenantId, commercialRequestId);
+      throw new UnrecoverableError(
+        `${LOGGRO_PUSH_UNCERTAIN}: a previous push may have reached Loggro — check the Bot table before retrying`,
+      );
+    }
+
+    let payload: Parameters<LoggroApiClient["createOrder"]>[2];
+    let connectionId: string;
+    try {
+      ({ payload, connectionId } = await this.buildPayload(tenantId, commercialRequestId));
+    } catch (error) {
+      // Nothing was sent to Loggro: hand the claim back so a retry is safe.
+      await this.release(tenantId, commercialRequestId);
+      throw error;
+    }
+
+    let created: Awaited<ReturnType<LoggroApiClient["createOrder"]>>;
+    try {
+      created = await this.apiClient.createOrder(tenantId, connectionId, payload);
+    } catch (error) {
+      if (isDefiniteRejection(error)) {
+        await this.release(tenantId, commercialRequestId);
+        throw error;
+      }
+      await this.markUncertain(tenantId, commercialRequestId, error);
+      throw new UnrecoverableError(
+        `${LOGGRO_PUSH_UNCERTAIN}: Loggro may have created the order — check the Bot table before retrying`,
+      );
+    }
+    // D-195 (docs/decisions.md): Loggro creates one independent order
+    // document PER ENTRY of `orders[]`, never a single order with several
+    // lines — a request with a mapped modifier returns 2+ ids here. Every
+    // one is tracked, not just the first: a real orphan (the modifier's own
+    // order, never recorded anywhere) was found live and cleaned up by hand
+    // before this fix existed.
+    const externalOrderIds = created.map((order) => order._id).filter(Boolean);
+    if (externalOrderIds.length === 0) {
+      await this.markUncertain(tenantId, commercialRequestId);
+      throw new UnrecoverableError(`${LOGGRO_PUSH_UNCERTAIN}: Loggro did not return any created order id`);
+    }
+    await this.db.withTenantTransaction(tenantId, (client) =>
+      client.query(
+        `update app.commercial_requests set pos_sync_status='synced',pos_external_order_id=$2,pos_synced_at=now(),pos_last_error_code=null where id=$1`,
+        [commercialRequestId, externalOrderIds],
+      ),
+    );
+    return { externalOrderIds };
+  }
+
+  private async buildPayload(
+    tenantId: string,
+    commercialRequestId: string,
+  ): Promise<{ payload: Parameters<LoggroApiClient["createOrder"]>[2]; connectionId: string }> {
     const context = await this.loadContext(tenantId, commercialRequestId);
     if (!context.tableNamePattern)
       throw new Error(
@@ -102,27 +188,65 @@ export class LoggroOrderSyncService {
         notes: [`Pedido #${reference}`, `Adición de: ${line.description}`],
       })),
     ]);
-    const created = await this.apiClient.createOrder(tenantId, context.connectionId, {
-      table: tableId,
-      group: randomObjectId(),
-      groupName: `WhatsApp - Pedido ${reference}`,
-      orders,
+    return {
+      connectionId: context.connectionId,
+      payload: {
+        table: tableId,
+        group: randomObjectId(),
+        groupName: `WhatsApp - Pedido ${reference}`,
+        orders,
+      },
+    };
+  }
+
+  // Atomic: only one caller can move the request from 'pending'/'failed' to
+  // 'pushing'. Everyone else learns why it cannot push right now.
+  private async claim(tenantId: string, commercialRequestId: string): Promise<Claim> {
+    return this.db.withTenantTransaction(tenantId, async (client) => {
+      const claimed = await client.query<{ id: string }>(
+        `update app.commercial_requests set pos_sync_status='pushing',pos_push_started_at=now()
+          where id=$1 and pos_sync_status in ('pending','failed') returning id`,
+        [commercialRequestId],
+      );
+      if (claimed.rows[0]) return { kind: "claimed" };
+      const current = await client.query<{
+        pos_sync_status: string;
+        pos_external_order_id: string[] | null;
+        pos_push_started_at: Date | string | null;
+      }>(
+        `select pos_sync_status,pos_external_order_id,pos_push_started_at from app.commercial_requests where id=$1`,
+        [commercialRequestId],
+      );
+      const row = current.rows[0];
+      if (!row) throw new UnrecoverableError("Commercial request was not found");
+      if (row.pos_sync_status === "synced")
+        return { kind: "already_synced", externalOrderIds: row.pos_external_order_id ?? [] };
+      if (row.pos_sync_status === "pushing") {
+        const startedAt = row.pos_push_started_at ? new Date(row.pos_push_started_at).getTime() : 0;
+        return Date.now() - startedAt > PUSH_STALE_AFTER_MS ? { kind: "stale" } : { kind: "in_flight" };
+      }
+      return { kind: "not_pushable", status: row.pos_sync_status };
     });
-    // D-195 (docs/decisions.md): Loggro creates one independent order
-    // document PER ENTRY of `orders[]`, never a single order with several
-    // lines — a request with a mapped modifier returns 2+ ids here. Every
-    // one is tracked, not just the first: a real orphan (the modifier's own
-    // order, never recorded anywhere) was found live and cleaned up by hand
-    // before this fix existed.
-    const externalOrderIds = created.map((order) => order._id).filter(Boolean);
-    if (externalOrderIds.length === 0) throw new Error("Loggro did not return any created order id");
+  }
+
+  private async release(tenantId: string, commercialRequestId: string): Promise<void> {
     await this.db.withTenantTransaction(tenantId, (client) =>
       client.query(
-        `update app.commercial_requests set pos_sync_status='synced',pos_external_order_id=$2,pos_synced_at=now(),pos_last_error_code=null where id=$1`,
-        [commercialRequestId, externalOrderIds],
+        `update app.commercial_requests set pos_sync_status='pending',pos_push_started_at=null where id=$1 and pos_sync_status='pushing'`,
+        [commercialRequestId],
       ),
     );
-    return { externalOrderIds };
+  }
+
+  private async markUncertain(tenantId: string, commercialRequestId: string, cause?: unknown): Promise<void> {
+    const detail = cause instanceof Error ? `: ${cause.message}` : "";
+    await this.db.withTenantTransaction(tenantId, (client) =>
+      client.query(
+        `update app.commercial_requests set pos_sync_status='failed',pos_last_error_code=$2,updated_at=now()
+          where id=$1 and pos_sync_status='pushing'`,
+        [commercialRequestId, `${LOGGRO_PUSH_UNCERTAIN}${detail}`.slice(0, 200)],
+      ),
+    );
   }
 
   // D-194 (docs/decisions.md): re-resolves the real matching tables on
@@ -229,8 +353,14 @@ export class LoggroOrderSyncService {
     const code = error instanceof Error ? error.message.slice(0, 200) : "UNKNOWN_ERROR";
     await this.db.withTenantTransaction(tenantId, (client) =>
       client.query(
-        `update app.commercial_requests set pos_sync_status='failed',pos_last_error_code=$2,updated_at=now() where id=$1`,
-        [commercialRequestId, code],
+        // Never downgrade a push that did land, and never overwrite the
+        // LOGGRO_PUSH_UNCERTAIN warning staff must act on (D-208).
+        // A request still 'pushing' when retries run out may have reached
+        // Loggro, so it is flagged LOGGRO_PUSH_UNCERTAIN, not a plain failure.
+        `update app.commercial_requests set pos_sync_status='failed',updated_at=now(),
+                pos_last_error_code=case when pos_sync_status='pushing' then $3 else $2 end
+          where id=$1 and pos_sync_status in ('pending','pushing')`,
+        [commercialRequestId, code, `${LOGGRO_PUSH_UNCERTAIN}: ${code}`.slice(0, 200)],
       ),
     );
   }
