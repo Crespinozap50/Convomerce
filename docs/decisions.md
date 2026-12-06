@@ -2506,3 +2506,19 @@ Pedido explícito, 5 puntos, con la viabilidad de cada uno evaluada contra el c�
 - **Panel**: en pedidos aceptados/en preparación aparece "Cancelar pedido enviado a cocina" (solo administradores) → ventana que advierte que ya está en Loggro y exige el motivo (botón desactivado hasta tener ≥5 caracteres).
 - **Verificado en vivo**: pedido real por WhatsApp → aceptado en el panel (llegó a Loggro `#E4992C2A`) → cancelado desde el panel con nota; Loggro real devuelve `status: "Cancelada"` y `causeCancel` con la nota; en la base `cancelled` + nota; el cliente recibió "Lo sentimos, tu pedido #… fue cancelado por el negocio…". 691 tests, `tsc -b` limpio.
 - **Pendiente detectado**: el pedido de prueba antiguo `#92D2BA14` (3 órdenes en Bot Convomerce 1) seguía **activo ("Espera") en Loggro** aunque se reportó como cancelado a mano; se puede cancelar con esta misma función.
+
+## D-208 — Un pedido nunca llega dos veces a Loggro
+
+**Estado: implementada con pruebas unitarias; sin verificar en vivo ni contra una base real (2026-12-06).**
+
+- **Problema**: `pushOrder` no revisaba si el pedido ya se había enviado, y el trabajo `order.confirmed` se reintenta. Si Loggro creaba el pedido y el proceso se caía (o fallaba la escritura final) antes de guardar los ids, el reintento lo volvía a crear: el mismo pedido dos veces en la cocina. Un trabajo duplicado o un "Reintentar" sobre un pedido en curso tenían el mismo efecto.
+- **Decisión**: antes de llamar a Loggro, el envío **reclama** el pedido de forma atómica (`pending`/`failed` → `pushing`, con `pos_push_started_at`). Solo quien reclama envía.
+  - Ya `synced`: devuelve los ids guardados y no llama a Loggro.
+  - `pushing` hace menos de 2 minutos: otro envío está en curso; el trabajo se reintenta más tarde sin enviar.
+  - `pushing` hace más de 2 minutos: un envío quedó a medias. **No se reenvía**: queda `failed` con `LOGGRO_PUSH_UNCERTAIN` para que el personal revise la mesa Bot y, si el pedido no está, use "Reintentar".
+  - Error antes de llamar a Loggro (producto sin mapear, sin patrón de mesas…): se devuelve el reclamo (`pending`) y el reintento es seguro.
+  - Loggro responde 4xx: lo rechazó, no creó nada; se devuelve el reclamo y el reintento es seguro.
+  - Tiempo agotado, error de red o 5xx: Loggro **pudo** haberlo creado; queda `LOGGRO_PUSH_UNCERTAIN`, sin reintento automático.
+- **Reintento manual y aceptar**: "Reintentar" solo procede si el envío está `failed` (`LOGGRO_RETRY_NOT_FAILED`). Aceptar un pedido solo encola el envío si no está `pushing` ni `synced`. `markFailed` nunca degrada un `synced` y marca como incierto lo que quedó `pushing`.
+- **Costo**: un 5xx o un timeout real de Loggro ya no se reintenta solo; requiere que alguien revise la mesa. Se prefirió eso a arriesgar un pedido doble.
+- **Migración**: `093_loggro_push_idempotent.sql` agrega `pushing` al check de `pos_sync_status` y la columna `pos_push_started_at`. Debe aplicarse antes de desplegar el código.
